@@ -1,0 +1,234 @@
+;;; agent-shell-session-restore.el --- Restore shells open when Emacs exited. -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2024 Alvaro Ramirez
+
+;; Author: Alvaro Ramirez https://xenodium.com
+;; URL: https://github.com/xenodium/agent-shell
+
+;; This package is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published by
+;; the Free Software Foundation; either version 3, or (at your option)
+;; any later version.
+
+;; This package is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+;;
+;; Save the sessions of shells open when Emacs exits, so
+;; `agent-shell-restore-all-sessions' can bring them back later.
+;;
+;; Report issues at https://github.com/xenodium/agent-shell/issues
+;;
+;; ✨ Please support this work https://github.com/sponsors/xenodium ✨
+
+;;; Code:
+
+(require 'map)
+(require 'seq)
+
+(declare-function agent-shell--display-buffer "agent-shell")
+(declare-function agent-shell--resolve-config-designator "agent-shell")
+(declare-function agent-shell--start "agent-shell")
+(declare-function agent-shell-buffers "agent-shell")
+(declare-function agent-shell-cwd "agent-shell-project")
+(declare-function agent-shell-viewport--show-buffer "agent-shell-viewport")
+
+(defvar agent-shell--state)
+(defvar agent-shell-prefer-viewport-interaction)
+
+(defvar agent-shell--saved-sessions-file
+  (locate-user-emacs-file "agent-shell/sessions.eld")
+  "File holding the sessions of shells open when Emacs last exited.")
+
+(defun agent-shell--restorable-session (shell-buffer)
+  "Return what restoring SHELL-BUFFER's session needs, or nil.
+
+Nil when the shell has no session yet, its agent supports neither
+`session/load' nor `session/resume', or the session was never used: not
+resumed and never prompted.  Agents may not keep such sessions (Claude
+Code only does after the first prompt), so there would be nothing to
+restore.
+
+For example, for a Claude Code shell in ~/proj/, returns
+\\='((:identifier . claude-code)
+    (:session-id . \"3f2a9c1e-7b4d-4e8a-9f10-2c6d8e5b1a77\")
+    (:cwd . \"/Users/me/proj/\")
+    (:buffer-name . \"Claude Code Agent @ proj\"))"
+  (with-current-buffer shell-buffer
+    (when-let* ((session-id (map-nested-elt agent-shell--state '(:session :id)))
+                ((or (map-elt agent-shell--state :supports-session-load)
+                     (map-elt agent-shell--state :supports-session-resume)))
+                ((or (equal (map-elt agent-shell--state :resume-session-id) session-id)
+                     (> (map-elt agent-shell--state :request-count) 0))))
+      (list (cons :identifier (map-nested-elt agent-shell--state
+                                              '(:agent-config :identifier)))
+            (cons :session-id session-id)
+            (cons :cwd (file-name-as-directory (agent-shell-cwd)))
+            (cons :buffer-name (buffer-name))))))
+
+(defun agent-shell--save-sessions ()
+  "Save the restorable sessions of all shells to a file.
+
+The file is `agent-shell--saved-sessions-file', holding a list of
+`agent-shell--restorable-session' values, replacing any saved earlier.
+With none to save, the file is deleted instead.  Skipped in batch mode.
+
+For example, with one prompted Claude Code shell open in ~/proj/, the
+file holds:
+
+  (((:identifier . claude-code)
+    (:session-id . \"3f2a9c1e-7b4d-4e8a-9f10-2c6d8e5b1a77\")
+    (:cwd . \"/Users/me/proj/\")
+    (:buffer-name . \"Claude Code Agent @ proj\")))
+
+Added to `kill-emacs-hook' when a shell starts."
+  (unless noninteractive
+    (with-demoted-errors "agent-shell: Could not save sessions: %S"
+      (if-let* ((sessions (seq-keep #'agent-shell--restorable-session
+                                    (agent-shell-buffers))))
+          (progn
+            (make-directory (file-name-directory agent-shell--saved-sessions-file) t)
+            (with-temp-file agent-shell--saved-sessions-file
+              (let ((print-length nil)
+                    (print-level nil))
+                (prin1 sessions (current-buffer)))))
+        (when (file-exists-p agent-shell--saved-sessions-file)
+          (delete-file agent-shell--saved-sessions-file))))))
+
+(defun agent-shell--read-saved-sessions ()
+  "Return the sessions in `agent-shell--saved-sessions-file'.
+
+As written by `agent-shell--save-sessions'.  A missing or unreadable
+file holds none.
+
+For example, with one Claude Code shell open at exit, returns
+\\='(((:identifier . claude-code)
+     (:session-id . \"3f2a9c1e-7b4d-4e8a-9f10-2c6d8e5b1a77\")
+     (:cwd . \"/Users/me/proj/\")
+     (:buffer-name . \"Claude Code Agent @ proj\")))"
+  (when (file-readable-p agent-shell--saved-sessions-file)
+    (with-temp-buffer
+      (insert-file-contents agent-shell--saved-sessions-file)
+      (when-let* ((sessions (ignore-errors (read (current-buffer))))
+                  ((proper-list-p sessions)))
+        sessions))))
+
+(defun agent-shell--session-open-p (session)
+  "Return the shell already holding SESSION's id, or nil.
+
+Counts a shell still resuming a session as holding it.
+
+For example, with \"Claude Code Agent @ proj\" open on session
+\"3f2a9c1e-7b4d-4e8a-9f10-2c6d8e5b1a77\", returns that shell's
+buffer for a SESSION with that `:session-id'."
+  (seq-find (lambda (shell-buffer)
+              (let ((state (buffer-local-value 'agent-shell--state shell-buffer)))
+                (member (map-elt session :session-id)
+                        (list (map-nested-elt state '(:session :id))
+                              (map-elt state :resume-session-id)))))
+            (agent-shell-buffers)))
+
+(defun agent-shell--raise-buffers (buffers)
+  "Move BUFFERS to the top of the buffer list, first one on top.
+
+Windows are left as they were, so a buffer they show stays above
+BUFFERS.  For example, raising shells A and B while visiting foo.el
+gives a buffer list starting:
+
+  (#<buffer foo.el> #<buffer A> #<buffer B> ...)"
+  (save-window-excursion
+    (set-window-dedicated-p nil nil)
+    (seq-do (lambda (buffer)
+              (set-window-buffer nil buffer)
+              ;; Records the window's buffer as the most recently
+              ;; selected, as `switch-to-buffer' does.
+              (select-window (selected-window)))
+            (reverse buffers))))
+
+;;;###autoload
+(defun agent-shell-restore-all-sessions ()
+  "Restore the sessions of shells open when Emacs last exited.
+
+Asks first, for example:
+
+  Restore 3 sessions? (y or n)
+
+Each shell starts in the background, in its original directory and
+under its original buffer name (unless that name is taken).  The first
+one, the most recently used when Emacs exited, is displayed, and all of
+them move to the top of the buffer list, in their original order.
+`agent-shell-session-restore-verbosity' decides how much of each
+conversation is shown.
+
+Sessions already open in a shell are left out.  Those whose agent is
+no longer in `agent-shell-agent-configs', or whose directory no longer
+exists, are skipped with a warning.  Saved sessions are forgotten once
+answered, whether restored or declined."
+  (interactive)
+  (let ((sessions (or (seq-remove #'agent-shell--session-open-p
+                                  (agent-shell--read-saved-sessions))
+                      (user-error "No sessions to restore"))))
+    (when (y-or-n-p (format "Restore %d session%s?"
+                            (seq-length sessions)
+                            (if (= (seq-length sessions) 1) "" "s")))
+      (let ((shells nil))
+        (seq-doseq (session sessions)
+          (let ((config (agent-shell--resolve-config-designator
+                         (map-elt session :identifier))))
+            (cond
+             ((not config)
+              (display-warning 'agent-shell
+                               (format "%s: no such agent config, skipping restoration"
+                                       (map-elt session :identifier))))
+             ((not (file-directory-p (map-elt session :cwd)))
+              (display-warning 'agent-shell
+                               (format "%s: %s no longer exists, skipping restoration"
+                                       (map-elt session :identifier)
+                                       (map-elt session :cwd))))
+             (t
+              (condition-case err
+                  (push (agent-shell--start
+                         :config config
+                         :session-id (map-elt session :session-id)
+                         :cwd (map-elt session :cwd)
+                         :buffer-name (unless (get-buffer (map-elt session :buffer-name))
+                                        (map-elt session :buffer-name))
+                         :new-session t
+                         :no-focus t)
+                        shells)
+                (error
+                 (display-warning 'agent-shell
+                                  (format "%s: %s, skipping restoration"
+                                          (map-elt session :identifier)
+                                          (error-message-string err)))))))))
+        (setq shells (nreverse shells))
+        (when shells
+          (if agent-shell-prefer-viewport-interaction
+              (agent-shell-viewport--show-buffer :shell-buffer (seq-first shells))
+            (agent-shell--display-buffer (seq-first shells))))
+        (agent-shell--raise-buffers shells)
+        (message "Restored %d of %d session%s" (seq-length shells) (seq-length sessions)
+                 (if (= (seq-length sessions) 1) "" "s"))))
+    (delete-file agent-shell--saved-sessions-file)))
+
+(defun agent-shell--offer-saved-sessions ()
+  "Return the shells restored from offering saved sessions, or nil.
+
+Offers `agent-shell-restore-all-sessions' only when no shell is open
+and there are saved sessions, as right after restarting Emacs.  So
+\\[agent-shell] restores them without having to remember another
+command."
+  (when (and (not (agent-shell-buffers))
+             (agent-shell--read-saved-sessions))
+    (agent-shell-restore-all-sessions)
+    (agent-shell-buffers)))
+
+(provide 'agent-shell-session-restore)
+
+;;; agent-shell-session-restore.el ends here
